@@ -701,3 +701,120 @@ class TestMoveToManySiblings:
         # Tree integrity must be clean.
         result = check_tree_integrity(simple_tree_model)
         assert result["total_issues"] == 0
+
+
+def _assert_paths_follow_parents(model) -> None:
+    """Every row's path is its parent's path plus its own order step.
+
+    check_tree_integrity() does not compare a child's path prefix with its
+    parent's path, so a stale-prefix move passes it; this asserts that
+    relationship directly for every row in the table.
+    """
+    from icv_tree.services.mutations import _compute_new_path
+
+    rows = {row.pk: row for row in model.objects.all()}
+    assert rows, "tree is empty, so the path assertions would be vacuous"
+    for row in rows.values():
+        parent_path = rows[row.parent_id].path if row.parent_id is not None else None
+        expected = _compute_new_path(parent_path, row.order, "/", 4)
+        assert row.path == expected, f"{row.name}: path {row.path!r}, expected {expected!r}"
+        assert row.depth == row.path.count("/"), f"{row.name}: depth {row.depth} disagrees with path {row.path!r}"
+
+
+@pytest.mark.django_db
+class TestMoveToUnderLaterSibling:
+    """The new parent's path is renumbered when the moved node leaves a gap.
+
+    Moving a node under its own later sibling (or anywhere inside that
+    sibling's subtree) closes the gap the node leaves, which shifts the new
+    parent's path one step down. move_to() must place the node under the
+    parent's post-shift path, not the path it read before the shift.
+    """
+
+    @pytest.fixture
+    def siblings(self, make_node):
+        """Two roots, each with a subtree.
+
+        Structure::
+
+            a          (0001)
+            └── a_kid  (0001/0001)
+            b          (0002)
+            ├── b1     (0002/0001)
+            └── b2     (0002/0002)
+        """
+        a = make_node("a")
+        a_kid = make_node("a_kid", parent=a)
+        b = make_node("b")
+        b1 = make_node("b1", parent=b)
+        b2 = make_node("b2", parent=b)
+        return {"a": a, "a_kid": a_kid, "b": b, "b1": b1, "b2": b2}
+
+    @pytest.mark.parametrize("position", ["first-child", "last-child"])
+    def test_move_under_later_sibling_uses_its_shifted_path(self, siblings, simple_tree_model, position):
+        a, b = siblings["a"], siblings["b"]
+        a.move_to(b, position)
+
+        a.refresh_from_db()
+        b.refresh_from_db()
+        assert b.path == "0001"
+        assert a.parent_id == b.pk
+        assert a.path.startswith(b.path + "/"), f"a at {a.path!r} is not under b at {b.path!r}"
+        _assert_paths_follow_parents(simple_tree_model)
+
+    @pytest.mark.parametrize("position", ["first-child", "last-child"])
+    def test_move_under_child_of_later_sibling_uses_its_shifted_path(self, siblings, simple_tree_model, position):
+        a, b1 = siblings["a"], siblings["b1"]
+        a.move_to(b1, position)
+
+        a.refresh_from_db()
+        b1.refresh_from_db()
+        assert b1.path == "0001/0001"
+        assert a.path.startswith(b1.path + "/"), f"a at {a.path!r} is not under b1 at {b1.path!r}"
+        _assert_paths_follow_parents(simple_tree_model)
+
+    @pytest.mark.parametrize("position", ["left", "right"])
+    def test_move_beside_child_of_later_sibling_uses_parents_shifted_path(self, siblings, simple_tree_model, position):
+        a, b, b1 = siblings["a"], siblings["b"], siblings["b1"]
+        a.move_to(b1, position)
+
+        a.refresh_from_db()
+        b.refresh_from_db()
+        assert b.path == "0001"
+        assert a.parent_id == b.pk
+        assert a.path.startswith(b.path + "/"), f"a at {a.path!r} is not under b at {b.path!r}"
+        _assert_paths_follow_parents(simple_tree_model)
+
+    def test_moved_subtree_follows_the_shifted_parent(self, siblings, simple_tree_model):
+        a, a_kid, b = siblings["a"], siblings["a_kid"], siblings["b"]
+        a.move_to(b, "last-child")
+
+        a.refresh_from_db()
+        a_kid.refresh_from_db()
+        assert a_kid.path.startswith(a.path + "/")
+        assert a_kid.depth == 2
+        _assert_paths_follow_parents(simple_tree_model)
+
+    def test_in_memory_node_matches_the_database(self, siblings):
+        a, b = siblings["a"], siblings["b"]
+        a.move_to(b, "first-child")
+
+        in_memory = (a.path, a.depth, a.order, a.parent_id)
+        a.refresh_from_db()
+        assert in_memory == (a.path, a.depth, a.order, a.parent_id)
+
+    def test_rebuild_repairs_a_row_left_at_a_stale_prefix(self, siblings, simple_tree_model):
+        """Rows written by the pre-fix move_to() are recoverable with rebuild()."""
+        from icv_tree.services import rebuild
+
+        a, a_kid, b = siblings["a"], siblings["a_kid"], siblings["b"]
+        a.move_to(b, "last-child")
+        # Reproduce the pre-fix result: a and its child under b's old path.
+        a.refresh_from_db()
+        stale = "0002" + a.path[len("0001") :]
+        simple_tree_model.objects.filter(pk=a.pk).update(path=stale)
+        simple_tree_model.objects.filter(pk=a_kid.pk).update(path=stale + "/0001")
+
+        rebuild(simple_tree_model)
+
+        _assert_paths_follow_parents(simple_tree_model)

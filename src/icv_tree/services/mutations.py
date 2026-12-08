@@ -513,6 +513,16 @@ def move_to(
                 for i in range(0, len(sib_desc), batch_size):
                     tree_objects.bulk_update(sib_desc[i : i + batch_size], ["path", "depth"])
 
+        # Re-read the destination parent's path. new_parent_path was read
+        # before Step 1, and Step 1 renumbers every source sibling after the
+        # node together with its subtree. When the destination parent is one
+        # of those siblings or sits inside one (moving a node under its own
+        # later sibling), its path has just shifted one step down, and
+        # Steps 2 and 3 would otherwise build paths on the stale prefix
+        # (icvoss/django-icv-tree#54). Depth is unchanged by a renumber.
+        if new_parent_id is not None and source_siblings_after:
+            new_parent_path = tree_objects.filter(pk=new_parent_id).values_list("path", flat=True).get()
+
         # Step 2: Make room at destination.
         # Siblings at >= new_order need order incremented.
         dest_siblings_at_or_after = list(

@@ -9,6 +9,32 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [1.3.3] - 2026-12-08
+
+### Fixed
+
+- **`move_to()` under a later sibling wrote the node at a stale path**
+  (icvoss/django-icv-tree#54). `move_to()` read the destination parent's path
+  before closing the gap the node leaves among its old siblings. When the
+  destination parent was one of the node's later siblings, or sat inside one,
+  closing the gap renumbered the parent's path, and the node (with its
+  subtree) was written under the parent's pre-move path: a path that is not
+  under its own parent. All four positions were affected (`first-child` and
+  `last-child` on such a target, `left` and `right` beside a child of one).
+  `move_to()` now re-reads the parent's path after the gap closes.
+  `check_tree_integrity()` does not compare a child's path prefix with its
+  parent's path, so it did not report the damage; `rebuild()` repairs rows
+  already written this way.
+
+### On upgrade
+
+- No API or settings change. A move under a later sibling now lands at the
+  path its parent actually has. A consumer that repairs the path after every
+  move (for example by recomputing it from the parent) can drop that step;
+  keeping it is harmless, because it finds nothing to repair.
+- Rows moved this way on 1.3.2 or earlier keep their stale path until
+  `rebuild()` (or `manage.py icv_tree_rebuild`) runs.
+
 ## [1.3.2] - 2026-11-26
 
 ### Added
