@@ -1,6 +1,6 @@
 """icv-tree — Materialised path tree structures for Django."""
 
-__version__ = "1.3.2"
+__version__ = "1.3.3"
 
 default_app_config = "icv_tree.apps.IcvTreeConfig"
 
