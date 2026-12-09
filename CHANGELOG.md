@@ -9,6 +9,29 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+### Added
+
+- **`move_to_root(node)`**, the public root-level counterpart of `move_to()`
+  (#56). It appends the node, with its subtree, as the last root of its own
+  scope, closes the gap among its old siblings and sends `node_moved` after
+  commit. A node that is already a root is left unchanged. A save-driven move
+  to root (`node.parent = None; node.save()`) now delegates to it.
+- **`compute_path(parent_path, order, *, separator=None, step_length=None)`**,
+  the public form of the path rule every service uses (#56), so a consumer
+  that writes tree fields itself no longer imports `_compute_new_path`.
+
+### Fixed
+
+- **A save-driven move to root rewrote another scope's descendants.** On a
+  model with `tree_scope_field`, the inline root move selected descendants by
+  path prefix without the scope filter, so a second scope with a node at the
+  same path had its subtree's paths rewritten too. `move_to_root()` scopes the
+  rewrite.
+- **Closing a sibling gap with a `None` scope value updated nothing.** The
+  raw reorder SQL compared `"scope_id" = NULL`, which matches no row; a `None`
+  value now compiles to `IS NULL`, so deletes and moves in a `None` scope
+  close the gap.
+
 ## [1.3.3] - 2026-12-08
 
 ### Fixed
