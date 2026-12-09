@@ -69,6 +69,105 @@ def _compute_new_path(
     return parent_path + separator + step
 
 
+def compute_path(
+    parent_path: str | None,
+    order: int,
+    *,
+    separator: str | None = None,
+    step_length: int | None = None,
+) -> str:
+    """Public path computation: the path a node at ``order`` under ``parent_path`` has.
+
+    The same rule every tree service uses (icvoss/django-icv-tree#56), so a
+    consumer that writes path, depth and order itself (for example inside a
+    custom ``save()``) never needs the private helper. ``separator`` and
+    ``step_length`` default to ``ICV_TREE_PATH_SEPARATOR`` and
+    ``ICV_TREE_STEP_LENGTH``.
+
+    Args:
+        parent_path: The parent node's path, or None for a root node.
+        order: The node's 0-based sibling order.
+        separator: Override for ``ICV_TREE_PATH_SEPARATOR``.
+        step_length: Override for ``ICV_TREE_STEP_LENGTH``.
+
+    Returns:
+        The path string, e.g. ``"0001"`` for the first root and
+        ``"0001/0003"`` for the third child of that root.
+    """
+    from ..conf import get_setting
+
+    if separator is None:
+        separator = get_setting("ICV_TREE_PATH_SEPARATOR", "/")
+    if step_length is None:
+        step_length = get_setting("ICV_TREE_STEP_LENGTH", 4)
+    return _compute_new_path(parent_path, order, separator, step_length)
+
+
+def move_to_root(node: TreeNode) -> None:
+    """Move a node, with its subtree, to the end of the root list of its tree.
+
+    The root-level counterpart of :func:`move_to`, which needs a target node
+    (icvoss/django-icv-tree#56). Reads the node's persisted position, closes
+    the gap among its old siblings, appends it as the last root of its own
+    scope (``tree_scope_field``; a scope value of ``None`` is its own scope),
+    and rewrites the paths and depths of its descendants. Multi-table
+    inheritance subtypes share the base model's namespace, as in ``move_to``.
+
+    A node that is already a root is left unchanged.
+
+    Args:
+        node: The node to move. Its in-memory ``parent_id``, ``path``,
+            ``depth`` and ``order`` are updated to the new position.
+
+    Side effects:
+        Wrapped in ``transaction.atomic()``; writes the node, its old
+        siblings' orders and its descendants; emits ``node_moved`` after
+        commit, as ``move_to`` does.
+    """
+    from ..conf import get_setting
+
+    separator = get_setting("ICV_TREE_PATH_SEPARATOR", "/")
+    step_length = get_setting("ICV_TREE_STEP_LENGTH", 4)
+    batch_size = get_setting("ICV_TREE_REBUILD_BATCH_SIZE", 1000)
+
+    tree_model = node._tree_model()
+    tree_objects = tree_model._default_manager
+
+    current = tree_objects.filter(pk=node.pk).values("parent_id", "path", "order").first()
+    if current is None:
+        raise TreeStructureError("move_to_root() needs a saved node.")
+    if current["parent_id"] is None:
+        return
+
+    old_parent_instance = tree_objects.filter(pk=current["parent_id"]).first()
+    old_parent_id = current["parent_id"]
+    old_path = current["path"]
+    old_order = current["order"]
+    scope_filter = node._scope_filter()
+
+    with transaction.atomic():
+        _reorder_siblings_after_removal(tree_model, old_parent_id, old_order, scope_filter or None)
+
+        new_order = tree_objects.filter(parent__isnull=True, **scope_filter).exclude(pk=node.pk).count()
+        new_path = _compute_new_path(None, new_order, separator, step_length)
+
+        descendants = list(tree_objects.filter(path__startswith=old_path + separator, **scope_filter).order_by("path"))
+        tree_objects.filter(pk=node.pk).update(parent_id=None, path=new_path, depth=0, order=new_order)
+        node.parent_id = None
+        node.path = new_path
+        node.depth = 0
+        node.order = new_order
+
+        if descendants:
+            for desc in descendants:
+                desc.path = new_path + desc.path[len(old_path) :]
+                desc.depth = desc.path.count(separator)
+            for i in range(0, len(descendants), batch_size):
+                tree_objects.bulk_update(descendants[i : i + batch_size], ["path", "depth"])
+
+    _send_node_moved(tree_model, tree_objects, node, old_parent_instance, None, old_path)
+
+
 def _send_node_moved(
     tree_model: type,
     tree_objects,
@@ -227,8 +326,13 @@ def _reorder_siblings_after_removal(
     scope_clauses: list[str] = []
     if scope_filter:
         for col, val in scope_filter.items():
-            scope_clauses.append(f'"{col}" = %s')
-            params.append(_bind(val))
+            # A None scope value is its own scope: "= NULL" matches no row,
+            # so it would leave the gap open (icvoss/django-icv-tree#56).
+            if val is None:
+                scope_clauses.append(f'"{col}" IS NULL')
+            else:
+                scope_clauses.append(f'"{col}" = %s')
+                params.append(_bind(val))
 
     extra_where = (" AND " + " AND ".join(scope_clauses)) if scope_clauses else ""
 

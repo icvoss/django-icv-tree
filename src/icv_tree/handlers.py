@@ -217,7 +217,7 @@ def handle_pre_save(sender, instance, **kwargs) -> None:  # type: ignore[no-unty
             # Parent has changed — delegate to move_to service.
             # We must reset the in-memory parent to the DB value first,
             # then call move_to with the new parent as target.
-            from .services.mutations import move_to
+            from .services.mutations import move_to, move_to_root
 
             new_parent = instance.parent
             # Reset instance to its current DB state.
@@ -229,70 +229,12 @@ def handle_pre_save(sender, instance, **kwargs) -> None:  # type: ignore[no-unty
             if new_parent is not None:
                 move_to(instance, new_parent, "last-child")
             else:
-                # Moving to root — use a root-level move.
-                # There is no natural 'right' target for a root move, so we
-                # rebuild the node's position as a new root appended at the end.
-                from .conf import get_setting
-                from .services.mutations import (
-                    _compute_new_path,
-                    _reorder_siblings_after_removal,
-                    _send_node_moved,
-                )
-
-                separator = get_setting("ICV_TREE_PATH_SEPARATOR", "/")
-                step_length = get_setting("ICV_TREE_STEP_LENGTH", 4)
-
-                # Route through the base tree model so MTI subtype siblings
-                # and descendants are seen.
-                tree_model = sender._tree_model()
-                tree_objects = sender._tree_objects()
-
-                # Captured before the parent is reset to None below, for the
-                # node_moved payload (icvoss/django-icv-tree#34).
-                old_parent_instance = instance.parent if instance.parent_id is not None else None
-
-                with __import__("django.db", fromlist=["transaction"]).transaction.atomic():
-                    old_parent_id = instance.parent_id
-                    old_order = instance.order
-                    _reorder_siblings_after_removal(sender, old_parent_id, old_order)
-
-                    scope_filter = {}
-                    scope_field = getattr(sender, "tree_scope_field", None)
-                    if scope_field:
-                        scope_filter[f"{scope_field}_id"] = getattr(instance, f"{scope_field}_id")
-
-                    new_order = tree_objects.filter(parent__isnull=True, **scope_filter).count()
-                    new_path = _compute_new_path(None, new_order, separator, step_length)
-
-                    # Update descendants.
-                    old_path = instance.path
-                    descendants = list(
-                        tree_objects.filter(
-                            path__startswith=old_path + separator,
-                        ).order_by("path")
-                    )
-                    instance.parent_id = None
-                    instance.path = new_path
-                    instance.depth = 0
-                    instance.order = new_order
-
-                    if descendants:
-                        for desc in descendants:
-                            desc.path = new_path + desc.path[len(old_path) :]
-                            desc.depth = desc.path.count(separator)
-                        batch_size = get_setting("ICV_TREE_REBUILD_BATCH_SIZE", 1000)
-                        for i in range(0, len(descendants), batch_size):
-                            tree_objects.bulk_update(
-                                descendants[i : i + batch_size],
-                                ["path", "depth"],
-                            )
-
-                # Emit node_moved after commit, same helper and timing as
-                # move_to() (icvoss/django-icv-tree#34). A save-driven move
-                # to root previously performed this move inline with no
-                # signal at all, while a move to a non-None parent already
-                # delegated to move_to(), which already sent it.
-                _send_node_moved(tree_model, tree_objects, instance, old_parent_instance, None, old_path)
+                # Moving to root: the public root-level counterpart of
+                # move_to() (icvoss/django-icv-tree#56). It closes the gap in
+                # the old parent's children, appends the node as the last
+                # root of its own scope, rewrites the subtree's paths and
+                # emits node_moved after commit (icvoss/django-icv-tree#34).
+                move_to_root(instance)
 
 
 def handle_post_delete(sender, instance, **kwargs) -> None:  # type: ignore[no-untyped-def]
